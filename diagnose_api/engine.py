@@ -12,6 +12,12 @@
 * 发送成功、未收到、且已确认本轮排空 -> merged（普通信号被内核合并）
 * 发送成功、未收到、但排空未确认（接收端先退出/超时/取消）
                           -> pending_verify（保留待核，下一轮可继续试跑）
+
+超时结论锁定：resume 等待 wait_timeout 超时即按当时实收序列收口为
+drain_timeout 并 sealed；超时响应、后续 GET 与 report.json 的状态/实收
+顺序/逐号判定保持一致。此后晚到的 received/drained/process_exited 只写入
+events/audit/收据日志（及 late_receipts/late_drained_at），不再改写结论。
+等待时限内收到 drained 或检具提前退出时，仍走上面的原有对账规则。
 """
 
 from __future__ import annotations
@@ -107,6 +113,14 @@ class Round:
     terminal_event: threading.Event = field(default_factory=threading.Event)
     cancel_requested: bool = False
     stdout_thread: Optional[threading.Thread] = field(default=None, repr=False)
+
+    # 恢复等待超时后，本轮结论按超时时刻的实收/判定锁定（sealed）。
+    # 此后晚到的 received/drained/process_exited 仍进入 events/audit/
+    # 检具收据日志，但不再改写 status、实收顺序与逐号判定。
+    sealed: bool = False
+    timeout_wait_s: Optional[float] = None
+    late_receipts: List[Dict[str, Any]] = field(default_factory=list)
+    late_drained_at: Optional[str] = None
 
     state_dir: Path = field(init=False)
     report_path: Path = field(init=False)
@@ -222,6 +236,10 @@ class RoundManager:
                 "drained_confirmed": r.drained_confirmed,
                 "reconcile_reason": r.reconcile_reason,
                 "drain_idle_ms": r.drain_idle_ms,
+                "sealed": r.sealed,
+                "timeout_wait_s": r.timeout_wait_s,
+                "late_drained_at": r.late_drained_at,
+                "late_receipts": [dict(rc) for rc in r.late_receipts],
                 "batches": [json.loads(json.dumps(b, ensure_ascii=False))
                             for b in r.batches],
                 "receipts": [dict(rc) for rc in r.receipts],
@@ -278,7 +296,21 @@ class RoundManager:
             return (f"排空已确认：实收 {c['received']} 个编号；"
                     f"合并 {c['merged']} 个；待核 {c['pending_verify']} 个。")
 
-        # receiver_exited / drain_timeout
+        if r.status == STATUS_DRAIN_TIMEOUT:
+            wait_desc = (f"{r.timeout_wait_s:g} 秒"
+                         if r.timeout_wait_s is not None else "设定的等待时长")
+            order = self._fmt_ids(r) if r.receipts else "[]"
+            return (
+                f"恢复请求只等待 {wait_desc} 即超时，时限内未收到检具的排空确认；"
+                f"已按超时时刻的实收顺序 {order} 锁定本轮结论："
+                f"实收 {c['received']} 个编号，发送成功但尚未收到的 "
+                f"{c['pending_verify']} 个编号（{self._pending_ids(r)}）"
+                "继续保留【待核】，不得判定合并。超时后晚到的实收、排空确认与"
+                "实际退出仍可在本轮事件时间线、audit.jsonl 与 "
+                "gauge/receipts.jsonl 中查到，但不会改写本次超时结论；"
+                "下一轮可立即建轮试跑复核。")
+
+        # receiver_exited
         return (f"接收端在确认排空之前退出（returncode={r.returncode}）："
                 f"实收 {c['received']} 个编号 {self._fmt_ids(r)}；"
                 f"另有 {c['pending_verify']} 个已发送成功但未收到的编号"
@@ -292,6 +324,12 @@ class RoundManager:
     def _merged_ids(r: Round) -> str:
         ids = [res["id"] for b in r.batches for res in b["results"]
                if res.get("verdict") == VERDICT_MERGED]
+        return "[" + ", ".join(str(i) for i in ids) + "]"
+
+    @staticmethod
+    def _pending_ids(r: Round) -> str:
+        ids = [res["id"] for b in r.batches for res in b["results"]
+               if res.get("verdict") == VERDICT_PENDING]
         return "[" + ", ".join(str(i) for i in ids) + "]"
 
     # ------------------------------------------------------------------ create
@@ -411,7 +449,7 @@ class RoundManager:
                 r.paused_ready.set()
             elif etype == "received":
                 order = ev.get("order") or (len(r.receipts) + 1)
-                r.receipts.append({
+                record = {
                     "order": int(order),
                     "id": ev.get("id"),
                     "signal": ev.get("signal"),
@@ -419,14 +457,26 @@ class RoundManager:
                     "sender_pid": ev.get("sender_pid"),
                     "gauge_ts_ms": ev.get("ts_ms"),
                     "received_at": now_iso(),
-                })
+                }
+                if r.sealed:
+                    # 超时结论已锁定：晚到实收只保留在运行记录
+                    # （events 时间线 / audit / gauge receipts.jsonl）
+                    # 与 late_receipts 中，不并入对账实收序列。
+                    r.late_receipts.append(record)
+                else:
+                    r.receipts.append(record)
             elif etype == "drained":
-                r.drained_confirmed = True
-                self._reconcile_locked(r, "drained_confirmed")
-                r.status = STATUS_DRAINED
-                r.terminal_at = now_iso()
-                r.terminal_event.set()
-                self._write_report(r)
+                if r.sealed:
+                    # 晚到的排空确认：仅留痕，不得把已锁定的超时结论
+                    # 改成 drained / merged（否则与超时响应及落盘报告冲突）。
+                    r.late_drained_at = now_iso()
+                else:
+                    r.drained_confirmed = True
+                    self._reconcile_locked(r, "drained_confirmed")
+                    r.status = STATUS_DRAINED
+                    r.terminal_at = now_iso()
+                    r.terminal_event.set()
+                    self._write_report(r)
             # exit_before_drain / signal_terminated 仅记录；
             # 终态由 _reap 在进程退出时统一收口。
 
@@ -552,16 +602,34 @@ class RoundManager:
         if not r.terminal_event.wait(wait_timeout):
             with self._lock:
                 if not r.terminal_event.is_set():
-                    self._reconcile_locked(r, "drain_wait_timeout")
-                    r.status = STATUS_DRAIN_TIMEOUT
-                    r.terminal_at = now_iso()
-                    r.terminal_event.set()
-                    self._write_report(r)
-            self.audit(r.round_id, "drain_timeout",
-                       {"wait_timeout": wait_timeout})
+                    self._finalize_timeout_locked(r, wait_timeout)
+            self.audit(r.round_id, "drain_timeout", {
+                "wait_timeout": wait_timeout,
+                "status": r.status,
+                "sealed": r.sealed,
+                "received_order": [rc["id"] for rc in r.receipts],
+                "verdicts": {res["id"]: res.get("verdict")
+                             for b in r.batches for res in b["results"]},
+            })
 
         self.audit(r.round_id, "resumed", {"final_status": r.status})
         return r
+
+    def _finalize_timeout_locked(self, r: Round, wait_timeout: float) -> None:
+        """恢复等待超时：按超时时刻的实收/判定锁定本轮结论。调用方持锁。
+
+        这是恢复接口在超时时返回的“本轮结论”：以当时的实收序列对账，
+        发送成功但尚未收到的编号一律 ``pending_verify``。锁定后晚到的
+        实收/排空/退出只进运行记录，不再改写状态、实收顺序与逐号判定，
+        从而保证超时响应、后续 GET 原轮与落盘 report.json 三者一致。
+        """
+        self._reconcile_locked(r, "drain_wait_timeout")
+        r.status = STATUS_DRAIN_TIMEOUT
+        r.terminal_at = now_iso()
+        r.timeout_wait_s = float(wait_timeout)
+        r.sealed = True
+        r.terminal_event.set()
+        self._write_report(r)
 
     def cancel(self, r: Round) -> Round:
         with self._lock:

@@ -130,6 +130,13 @@
     padding:12px 16px; border-radius:10px; font-size:13px; box-shadow:0 10px 30px rgba(0,0,0,.4);
     display:none; z-index:50; white-space:pre-wrap; }
   .toast.show { display:block; }
+  .toast.ok { border-left-color: var(--ok); }
+  .toast.err { border-left-color: var(--bad); }
+  .toast.warn { border-left-color: var(--warn); }
+  .sealed-note { border:1px solid rgba(245,166,35,.4); background:rgba(245,166,35,.08);
+    color:#ffc46b; border-radius:10px; padding:9px 12px; font-size:12.5px; margin:0 0 12px; }
+  .late-rcpt { margin-top:8px; font-size:12px; color:var(--muted); }
+  .late-rcpt .rcpt { background:#141b2e; opacity:.85; }
   footer { color:var(--muted); font-size:12px; text-align:center; margin-top:26px; }
   .kbd { font-family:var(--mono); background:#0d1322; border:1px solid var(--line);
     border-bottom-width:2px; border-radius:5px; padding:1px 6px; font-size:11px; }
@@ -258,13 +265,15 @@ function esc(s){
   return String(s ?? '').replace(/[&<>"']/g, c =>
     ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
-function toast(msg, isErr){
+function toast(msg, kind){
+  // kind: true/'err' 错误红；'warn' 超时锁定琥珀；其余（false/'ok'）成功绿
+  const tone = kind === true || kind === 'err' ? 'err'
+             : kind === 'warn' ? 'warn' : 'ok';
   const t = document.getElementById('toast');
   t.textContent = msg;
-  t.style.borderLeftColor = isErr ? 'var(--bad)' : 'var(--ok)';
-  t.classList.add('show');
+  t.className = 'toast show ' + tone;
   clearTimeout(t._h);
-  t._h = setTimeout(()=>t.classList.remove('show'), 6000);
+  t._h = setTimeout(()=>t.classList.remove('show'), 8000);
 }
 async function api(path, opts={}){
   const res = await fetch(API + path, {
@@ -377,6 +386,18 @@ function renderRound(r){
         <span class="muted" style="font-size:11px">${esc(x.signal_name||('sig'+x.signal))}</span></span>`).join('')}
     </div>` : '<div class="empty">暂无实收记录（检具未上报任何 received 事件）</div>';
 
+  // 超时锁定后才晚到的实收：仅运行记录留痕，不计入上面的结论实收顺序
+  const lateRcpts = (r.late_receipts && r.late_receipts.length) ? `
+    <div class="late-rcpt">超时后晚到实收（仅留痕，不改写本轮结论顺序/判定）：
+      ${r.late_receipts.map(x=>`<span class="rcpt"><span class="order">#${esc(x.order)}</span><span class="id">${esc(x.id)}</span></span>`).join(' ')}
+    </div>` : '';
+
+  const sealedNote = r.sealed ? `
+    <div class="sealed-note">⏱ 恢复等待 ${esc(r.timeout_wait_s ?? '?')} 秒超时，本轮结论已按
+      <b>超时时刻</b>的实收顺序与逐号判定<b>锁定</b>：此后晚到的实收、排空确认与检具退出
+      只记录在下方事件时间线、audit.jsonl 与 gauge/receipts.jsonl 中，不再把
+      「待核」改成「合并」；查询原轮与读取 report.json 均与超时响应一致，下一轮可立即试跑。</div>` : '';
+
   // 批次表
   const batches = r.batches.length ? r.batches.map(b=>`
     <div style="margin-bottom:14px">
@@ -430,6 +451,7 @@ function renderRound(r){
     <div class="row" style="margin-bottom:10px">
       <span class="pill">${esc(r.round_id)}</span>
       ${statusBadge(r.status)}
+      ${r.sealed ? '<span class="badge b-timeout">结论已锁定（超时口径）</span>' : ''}
       <span class="muted" style="font-size:12px">
         ${r.mode==='normal'?'普通信号':'实时信号'} · pid ${r.gauge_pid??'—'} ·
         signal ${r.signal_no??'—'} · ${r.created_at}
@@ -437,8 +459,10 @@ function renderRound(r){
       </span>
     </div>
     ${diag}
+    ${sealedNote}
     <label class="field" style="margin-top:2px">按实收顺序收到的编号（检具 JSONL 事件）</label>
     ${rcpts}
+    ${lateRcpts}
     <label class="field">按批发送成败</label>
     ${batches}
     <label class="field">排空对账（依据 drained 确认 / 进程退出）</label>
@@ -559,7 +583,15 @@ async function resumeRound(){
     const r = await api(`/api/rounds/${currentId}/resume`,
       {method:'POST', body:{wait_timeout:20}});
     renderRound(r); clearInterval(pollTimer); loadRounds();
-    toast(`恢复完成：状态 ${r.status}，实收 ${r.received_order.join(',') || '空'}`);
+    if (r.status === 'drain_timeout') {
+      const pending = (r.reconciliation||[]).filter(x=>x.verdict==='pending_verify')
+        .map(x=>x.id).join(',');
+      toast(`恢复等待超时：已按超时时刻锁定结论（${r.status}），实收 `
+        + `${r.received_order.join(',') || '空'}；${pending ? '编号 '+pending+' 仍为待核' : '无待核编号'}。`
+        + '晚到事件仅记录，可立即发起下一轮。', 'warn');
+    } else {
+      toast(`恢复完成：状态 ${r.status}，实收 ${r.received_order.join(',') || '空'}`);
+    }
   } catch(e){ toast('恢复失败：'+e.message, true); }
   finally { setBusy(['btn-resume'], false); }
 }

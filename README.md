@@ -67,6 +67,7 @@
 │   ├── build_elf.sh            # 用 gcc 重新编译两个 ELF
 │   ├── run_local.sh           # 本地直接启动 API（自动构建 ELF）
 │   ├── verify_scenario.py      # 端到端验证器（39 项断言，可对 Compose 跑）
+│   ├── verify_timeout_seal.py  # 超时结论锁定专项回归（30 项断言，含竞态测试）
 │   └── demo_curl.sh           # curl 一键复现三种情形
 └── data/                       # 运行期产物（report.json / audit.jsonl / 收据日志）
     └── .gitkeep
@@ -241,7 +242,7 @@ curl -s -X POST $B/api/rounds/$RID/cancel
 | `GET /api/rounds/{id}` | 完整轮次：批次发送记录、实收序列、对账、诊断、事件时间线 |
 | `GET /api/rounds/{id}/receipts` | 仅实收记录（按到达顺序，含 `order`/`id`/`signal`/`si_code`） |
 | `POST /api/rounds/{id}/batches` | 暂停期间发送一批。body：`{"ids":[11,12]}`。返回 201 快照 |
-| `POST /api/rounds/{id}/resume` | 下发 `RESUME`，等待排空/退出终态并对账。body：`{"wait_timeout":20}` |
+| `POST /api/rounds/{id}/resume` | 下发 `RESUME`，等待排空/退出终态并对账。body：`{"wait_timeout":20}`。**等待超时也返回 200 与本轮结论**：按超时时刻的实收序列对账，状态收口为 `drain_timeout`，发送成功但未收到的编号保持 `pending_verify`，并把该结论**锁定**（`sealed:true`）；此后查询原轮或读取 `report.json`，状态/实收顺序/逐号判定都与超时响应一致，晚到事件只进运行记录 |
 | `POST /api/rounds/{id}/cancel` | 终止检具，本轮收口为 `cancelled`，未确认编号保留待核 |
 | `POST /api/scenarios/standard` | 自动执行剧本 `[11,12]→[21,22]` 并返回轮次 + 5 项服务端校验 |
 | `POST /api/scenarios/comparison` | 顺序跑普通、实时、普通+退出注入三组，返回对照摘要与完整轮次 |
@@ -257,12 +258,33 @@ curl -s -X POST $B/api/rounds/$RID/cancel
 **轮次状态机**
 
 ```
-starting ──> paused ──> resuming ──> drained            （收到 drained，排空确认）
+starting ──> paused ──> resuming ──> drained            （等待时限内收到 drained，排空确认）
                               └─────> receiver_exited   （drained 前进程退出，含故障注入）
-                              └─────> drain_timeout     （等待超时，保守待核）
+                              └─────> drain_timeout     （等待超时：按超时时刻快照收口并锁定结论，
+                                                          未收编号保守待核；晚到事件只留痕不改判）
            └──────────────────────> cancelled           （人工取消）
            └──────────────────────> error               （ELF 启动/暂停超时）
 ```
+
+**超时结论锁定（关键一致性契约）**：当 `resume` 的 `wait_timeout` 短于检具的
+排空静默窗口（例如 `drain_idle_ms=1500`、`wait_timeout=0.2`，暂停期只发
+`11、12`）时，接口在约 0.2s 返回 `drain_timeout` 结论：超时时刻已实收的
+`11` 判 `received`（普通信号合并后首个待决实例会立即被取走），发送成功但
+尚未收到的 `12` 判 `pending_verify`，响应中的 `received_order=[11]`。
+该结论随即锁定：
+
+- 之后 `GET /api/rounds/{id}` 与落盘 `data/rounds/<id>/report.json` 的
+  `status`、`received_order`、`reconciliation[].verdict`（及
+  `drained_confirmed`/`summary`）都与超时响应逐字段一致，**不会**在约 1.5s
+  后晚到的 `drained` 事件到达时被改成 `drained`/`merged`，报告也不会被改写；
+- 晚到的 `received`（进入快照 `late_receipts` 与事件时间线）、`drained`
+  （快照 `late_drained_at`）与进程 `process_exited` 仍完整保留在原轮的
+  `events` 时间线、`data/audit.jsonl` 与
+  `data/rounds/<id>/gauge/receipts.jsonl` 中；
+- 旧检具进程按自身静默窗口自然退出，无需等待；下一轮可立即 `POST /api/rounds`
+  新建并试跑（不同轮次独立进程、独立 state 目录）；
+- 若 `drained` 或检具提前退出在 `wait_timeout` 时限内到达，则走原有对账规则：
+  排空确认 → 未收编号判 `merged`；排空前退出 → 未收编号保留 `pending_verify`。
 
 **逐编号判定（`reconciliation[].verdict`）**
 
@@ -357,8 +379,15 @@ realtime + sigqueue       ：4 次 rc=0；依次 dequeue value=11,12,21,22
 # 对源码 + 仓库内 ELF 自动拉起 API（动态端口、临时 DATA_DIR），跑 39 项断言
 python3 scripts/verify_scenario.py
 
+# 超时结论锁定专项回归（30 项断言）：1500ms 排空窗口 + 0.2s 等待，
+# 校验超时响应 / 后续 GET / report.json 三者一致、晚到事件留痕、
+# 下一轮立即试跑、时限内 drained/提前退出沿用原对账规则，
+# 另含引擎级“锁定后晚到实收”竞态测试
+python3 scripts/verify_timeout_seal.py
+
 # 对已启动的服务（例如 docker compose 映射的 8080）验证
 BASE_URL=http://127.0.0.1:8080 python3 scripts/verify_scenario.py
+BASE_URL=http://127.0.0.1:8080 python3 scripts/verify_timeout_seal.py
 ```
 
 覆盖：健康检查/仪表盘/配置；普通剧本的两批顺序、四次发送成功、
@@ -373,7 +402,16 @@ BASE_URL=http://127.0.0.1:8080 python3 scripts/verify_scenario.py
 ```
 验证项 39 个，通过 39，失败 0
 ALL_SCENARIO_CHECKS_PASSED
+
+超时锁定回归验证项 30 个，通过 30，失败 0
+TIMEOUT_SEAL_CHECKS_PASSED
 ```
+
+其中超时专项在 `drain_idle_ms=1500`、`wait_timeout=0.2`、`[11,12]`
+剧本下实测：恢复请求 `0.20s` 左右返回 `drain_timeout`（实收 `[11]`、
+`12=pending_verify`）；等待约 2.4s 晚到 `drained`/退出后，GET 原轮与
+`report.json` 的结论仍与超时响应逐字段一致，事件/审计/收据日志可查
+晚到记录，且期间新建的下一轮 `[7,8]` 正常收口。
 
 每轮产物另存于 `data/rounds/<round_id>/report.json`（完整快照）与
 `gauge/receipts.jsonl`（检具原始事件），全局动作审计在
